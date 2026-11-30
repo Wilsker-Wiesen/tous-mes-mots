@@ -18,6 +18,8 @@ export interface AudioPack {
 export interface AudioManifest {
   key: string;
   packs: AudioPack[];
+  /** Stimme je Sprache, mit der die gepackten Aufnahmen erzeugt wurden (nur für das Erzeugen). */
+  voices?: Record<string, string>;
 }
 
 export interface Clip {

@@ -355,6 +355,20 @@ Jan fährt mit Navigation. Sagt Maps etwas an, nimmt iOS der App den Ton.
 - Nur mit nachgebauten Browser-Schnittstellen getestet; ob iOS die Signale so liefert, zeigt erst die Fahrt.
   Duckt iOS die App nur (leiser statt unterbrochen), gibt es kein Signal und nichts wird wiederholt.
 
+## Französische Stimme siwis (30.11.2026)
+
+Jan fand die französische Pocket-Stimme (fantine) in der Abfrage unbrauchbar und wählte die Frauenstimme aus EQT.
+
+- **Französisch: Piper, Stimme siwis** (`fr_FR-siwis-medium`, Daten SIWIS/University of Edinburgh, CC BY 4.0;
+  Piper GPL-3.0, nur als Werkzeug auf dem Mac). Modell als Kopie in `private/tts/piper/`, Python aus
+  `~/Developer/EQT/.venv` (piper-tts, numpy, pyloudnorm; anderes mit `--python=…`). Lautheit −22 LUFS wie in EQT.
+  Piper ist viel schneller als Pocket TTS (Minuten statt Stunden). Deutsch bleibt Pocket TTS `juergen`.
+- **Stimmwechsel ohne Neupacken des Ganzen:** Das Inhaltsverzeichnis merkt sich die Stimme je Sprache (`voices`).
+  Wechselt sie, werden die Einträge dieser Sprache aus den alten Paketen ausgetragen und neu gepackt. Alte Pakete
+  bleiben unverändert (ihre deutschen Aufnahmen gelten weiter), die ausgetragenen Stellen sind toter Ballast.
+  Geräte laden nur die neuen Pakete und überschreiben die alten französischen Aufnahmen.
+- Französische Aufnahmen haben die Stimme im Dateinamen-Hash, deutsche nicht (damit die vorhandenen gültig bleiben).
+
 ## Widersprüche Briefing ↔ Konzept (Briefing gilt)
 
 | Punkt | Briefing | Konzept | Umsetzung |

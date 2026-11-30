@@ -2,13 +2,16 @@
 //   npm run audio                  # alles Fehlende erzeugen, dann packen
 //   npm run audio -- --limit=20    # nur 20 Aufnahmen (Probe)
 //   npm run audio -- --nur-packen
-//   npm run audio -- --modell=normal  # kleinere, schnellere Modelle statt der 24-Schichten-Modelle
+//   npm run audio -- --modell=normal  # kleinere, schnellere deutsche Modelle statt der 24-Schichten-Modelle
+//   npm run audio -- --python=…       # Python mit piper-tts, numpy, pyloudnorm (Standard: ~/Developer/EQT/.venv)
+// Französisch spricht Piper (Stimme siwis, Modell in private/tts/piper/), Deutsch Pocket TTS (juergen).
 // Veröffentlicht wird mit npm run daten. Rohaufnahmen und Inhaltsverzeichnis bleiben in private/audio/.
 
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { createInterface } from 'node:readline';
 import { join, resolve } from 'node:path';
 import { clipKey, collectClips, encryptPack, newAudioKey, planPacks, type AudioManifest, type AudioPack, type Clip } from '../src/core/audio.ts';
 import type { CardsFile } from '../src/core/types.ts';
@@ -27,12 +30,16 @@ const CLIPS = join(ROOT, 'clips');
 const MANIFEST = join(ROOT, 'manifest.json');
 const PACK_BYTES = 20 * 1024 * 1024;
 
-const VOICES: Record<SpeechLang, { language: string; voice: string; base: number }> = {
-  'fr-FR': { language: model === '24l' ? 'french_24l' : 'french', voice: 'fantine', base: 8100 },
-  'de-DE': { language: model === '24l' ? 'german_24l' : 'german', voice: 'juergen', base: 8200 },
-};
+const GERMAN = { language: model === '24l' ? 'german_24l' : 'german', voice: 'juergen', base: 8200 };
+const PIPER_MODEL = resolve('private/tts/piper/fr_FR-siwis-medium.onnx');
+const PYTHON = option('python') ?? join(homedir(), 'Developer/EQT/.venv/bin/python');
 
-const clipFile = (c: Clip) => join(CLIPS, `${createHash('sha1').update(clipKey(c.lang, c.text)).digest('hex')}.m4a`);
+/** Stimme je Sprache. Ändert sie sich, werden die Aufnahmen dieser Sprache neu erzeugt und neu gepackt. */
+const VOICE_IDS: Record<SpeechLang, string> = { 'fr-FR': 'siwis', 'de-DE': 'juergen' };
+/** Teil des Dateinamens; Deutsch ohne, damit die vorhandenen Aufnahmen gültig bleiben. */
+const fileTag = (lang: SpeechLang) => (lang === 'fr-FR' ? `${VOICE_IDS[lang]}|` : '');
+
+const clipFile = (c: Clip) => join(CLIPS, `${createHash('sha1').update(fileTag(c.lang) + clipKey(c.lang, c.text)).digest('hex')}.m4a`);
 
 function readClips(): Clip[] {
   const cards = JSON.parse(readFileSync('public/data/cards.json', 'utf8')) as CardsFile;
@@ -74,6 +81,24 @@ async function startServer(bin: string, args: string[], port: number): Promise<C
   throw new Error(`Server auf Port ${port} ${exited ? 'ist abgestürzt' : 'antwortet nicht'}. Protokoll: ${log}`);
 }
 
+/** Ein Python-Prozess mit geladenem Piper-Modell; Aufträge nacheinander über stdin/stdout. */
+function startPiper(): { speak: (text: string, wav: string) => Promise<void>; stop: () => void } {
+  if (!existsSync(PYTHON)) throw new Error(`Python mit Piper fehlt: ${PYTHON} (oder --python=…)`);
+  if (!existsSync(PIPER_MODEL)) throw new Error(`Piper-Modell fehlt: ${PIPER_MODEL}`);
+  const proc = spawn(PYTHON, [resolve('scripts/piper_batch.py'), PIPER_MODEL], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const waiting: ((line: string) => void)[] = [];
+  createInterface({ input: proc.stdout }).on('line', (line) => waiting.shift()?.(line));
+  proc.on('exit', () => waiting.splice(0).forEach((w) => w('fehler: Piper beendet')));
+  return {
+    speak: (text, wav) =>
+      new Promise((done, fail) => {
+        waiting.push((line) => (line === 'ok' ? done() : fail(new Error(`Piper: ${line}`))));
+        proc.stdin.write(`${JSON.stringify({ text, out: wav })}\n`);
+      }),
+    stop: () => proc.kill(),
+  };
+}
+
 async function pocketWav(text: string, port: number, wav: string): Promise<void> {
   const form = new FormData();
   form.set('text', text);
@@ -99,55 +124,70 @@ async function generate(): Promise<void> {
   const stop = () => servers.forEach((s) => s.kill());
   process.on('SIGINT', () => (stop(), process.exit(130)));
 
-  type Worker = { lang: SpeechLang; port: number };
-  const workers: Worker[] = [];
+  type Worker = { lang: SpeechLang; port: number; piper?: ReturnType<typeof startPiper> };
   const start = Date.now();
   let done = 0;
   let chars = 0;
   const total = missing.reduce((a, c) => a + c.text.length, 0);
   try {
-    if (engine === 'pocket') {
-      const bin = pocketBinary();
-      console.log('Warte auf die Modelle (beim ersten Mal werden sie heruntergeladen) …');
-      for (const lang of ['fr-FR', 'de-DE'] as SpeechLang[]) {
-        if (!missing.some((c) => c.lang === lang)) continue;
-        const v = VOICES[lang];
-        for (let i = 0; i < parallel; i++) {
-          const port = v.base + i;
-          // Nacheinander: Gleichzeitig gestartete Server stören sich beim Laden des Modells.
-          servers.push(await startServer(bin, ['serve', '--language', v.language, '--default-voice', v.voice], port));
-          workers.push({ lang, port });
-        }
-      }
-    } else {
-      // Nur zum Testen der Abläufe: Systemstimme statt Pocket TTS.
-      workers.push({ lang: 'fr-FR', port: 0 }, { lang: 'de-DE', port: 0 });
-    }
-
     const queues: Record<SpeechLang, Clip[]> = { 'fr-FR': missing.filter((c) => c.lang === 'fr-FR'), 'de-DE': missing.filter((c) => c.lang === 'de-DE') };
-    await Promise.all(
-      workers.map(async (w, n) => {
-        for (let clip = queues[w.lang].shift(); clip; clip = queues[w.lang].shift()) {
-          const base = join(tmp, `${n}`);
-          const target = clipFile(clip);
-          if (engine === 'pocket') {
-            await pocketWav(clip.text, w.port, `${base}.wav`);
-            toAac(`${base}.wav`, `${base}.m4a`);
-          } else {
-            execFileSync('say', ['-o', `${base}.aiff`, '--', clip.text]);
-            toAac(`${base}.aiff`, `${base}.m4a`);
+    const work = (workers: Worker[]) =>
+      Promise.all(
+        workers.map(async (w, n) => {
+          for (let clip = queues[w.lang].shift(); clip; clip = queues[w.lang].shift()) {
+            const base = join(tmp, `${w.lang}-${n}`);
+            const target = clipFile(clip);
+            if (w.piper) {
+              await w.piper.speak(clip.text, `${base}.wav`);
+              toAac(`${base}.wav`, `${base}.m4a`);
+            } else if (engine === 'pocket') {
+              await pocketWav(clip.text, w.port, `${base}.wav`);
+              toAac(`${base}.wav`, `${base}.m4a`);
+            } else {
+              execFileSync('say', ['-o', `${base}.aiff`, '--', clip.text]);
+              toAac(`${base}.aiff`, `${base}.m4a`);
+            }
+            renameSync(`${base}.m4a`, target);
+            done++;
+            chars += clip.text.length;
+            if (done % 25 === 0 || done === missing.length) {
+              const secs = (Date.now() - start) / 1000;
+              const left = (secs / chars) * (total - chars);
+              console.log(`${done}/${missing.length} · ${Math.round(secs / 60)} min vergangen · noch etwa ${Math.round(left / 60)} min`);
+            }
           }
-          renameSync(`${base}.m4a`, target);
-          done++;
-          chars += clip.text.length;
-          if (done % 25 === 0 || done === missing.length) {
-            const secs = (Date.now() - start) / 1000;
-            const left = (secs / chars) * (total - chars);
-            console.log(`${done}/${missing.length} · ${Math.round(secs / 60)} min vergangen · noch etwa ${Math.round(left / 60)} min`);
-          }
+        }),
+      );
+
+    if (engine !== 'pocket') {
+      // Nur zum Testen der Abläufe: Systemstimme statt Piper und Pocket TTS.
+      await work([{ lang: 'fr-FR', port: 0 }, { lang: 'de-DE', port: 0 }]);
+    } else {
+      // Sprachen nacheinander: Piper belegt alle Kerne, Pocket-Server nehmen daneben keine Verbindungen mehr an.
+      if (queues['fr-FR'].length > 0) {
+        const workers: Worker[] = [];
+        for (let i = 0; i < parallel; i++) {
+          const piper = startPiper();
+          servers.push({ kill: piper.stop } as unknown as ChildProcess);
+          workers.push({ lang: 'fr-FR', port: 0, piper });
         }
-      }),
-    );
+        await work(workers);
+        stop();
+        servers.length = 0;
+      }
+      if (queues['de-DE'].length > 0) {
+        const bin = pocketBinary();
+        console.log('Französisch fertig. Warte auf die deutschen Modelle …');
+        const workers: Worker[] = [];
+        for (let i = 0; i < parallel; i++) {
+          const port = GERMAN.base + i;
+          // Nacheinander: Gleichzeitig gestartete Server stören sich beim Laden des Modells.
+          servers.push(await startServer(bin, ['serve', '--language', GERMAN.language, '--default-voice', GERMAN.voice], port));
+          workers.push({ lang: 'de-DE', port });
+        }
+        await work(workers);
+      }
+    }
     if (Number.isFinite(limit)) {
       const hours = ((Date.now() - start) / 3_600_000 / chars) * (openChars - chars);
       console.log(`Probe fertig: private/audio/clips/. Der Rest dauert in diesem Tempo etwa ${hours.toFixed(1)} Stunden.`);
@@ -164,6 +204,14 @@ async function pack(): Promise<void> {
   const clips = readClips();
   mkdirSync(PUBLIC, { recursive: true });
   const manifest: AudioManifest = existsSync(MANIFEST) ? (JSON.parse(readFileSync(MANIFEST, 'utf8')) as AudioManifest) : { key: newAudioKey(), packs: [] };
+  // Neue Stimme einer Sprache: deren Aufnahmen aus den alten Paketen austragen, sie kommen neu gepackt dazu.
+  // Die alten Pakete bleiben unverändert (der Rest darin gilt weiter); Geräte überspringen ausgetragene Stellen.
+  manifest.voices ??= { 'fr-FR': 'fantine', 'de-DE': 'juergen' };
+  for (const lang of Object.keys(VOICE_IDS) as SpeechLang[]) {
+    if (manifest.voices[lang] === VOICE_IDS[lang]) continue;
+    for (const p of manifest.packs) for (const k of Object.keys(p.clips)) if (k.startsWith(`${lang}|`)) delete p.clips[k];
+    manifest.voices[lang] = VOICE_IDS[lang];
+  }
   const packed = new Set(manifest.packs.flatMap((p) => Object.keys(p.clips)));
   const fresh = clips.filter((c) => !packed.has(clipKey(c.lang, c.text)) && existsSync(clipFile(c))).map((c) => ({ ...c, size: statSync(clipFile(c)).size }));
   const absent = clips.filter((c) => !packed.has(clipKey(c.lang, c.text)) && !existsSync(clipFile(c))).length;
@@ -196,6 +244,6 @@ async function main() {
 }
 
 main().catch((err: unknown) => {
-  console.error(err instanceof Error ? err.message : err);
+  console.error(err instanceof Error ? `${err.message}${err.cause ? ` (${String(err.cause)})` : ''}` : err);
   process.exit(1);
 });
